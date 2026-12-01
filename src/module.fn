@@ -1,0 +1,187 @@
+package pam
+
+import std.bytes
+import texts
+
+extern c fn userNative(handle *void, &code i32) String as foundation_pam_user
+
+extern c fn askNative(
+    handle *void,
+    style i32,
+    prompt String,
+    &length u64,
+    &code i32
+) *u8 as foundation_pam_ask
+
+extern c fn tellNative(
+    handle *void,
+    style i32,
+    message String
+) i32 as foundation_pam_tell
+
+extern c fn bufferNative(length u64) *u8 as foundation_pam_buffer
+
+extern c fn releaseNative(buffer *u8, length u64) void as foundation_pam_release
+
+extern c fn keepNative(
+    handle *void,
+    name String,
+    data *u8,
+    length u64
+) i32 as foundation_pam_keep
+
+extern c fn keptNative(
+    handle *void,
+    name String,
+    &length u64,
+    &code i32
+) *const u8 as foundation_pam_kept_data
+
+extern c fn argumentNative(
+    count i32,
+    values *const *const u8,
+    index i32
+) String as foundation_pam_argument
+
+// The PAM handle libpam gives a module, or a transaction gives its
+// application. A code that is not Success comes back as the error.
+struct Handle {
+    raw *void
+
+    // Returns the name of the user, asking for it through the conversation
+    // when the application gave none. A name that is not UTF-8 is refused
+    // with UserUnknown.
+    fn User(self) Result<String, i32> {
+        var code i32 = 0
+        // SAFETY: `raw` is the live handle libpam gave for this call.
+        unsafe {
+            const name = userNative(self.raw, &code)
+            if code != Success() return .Err(code)
+            return .Ok(name)
+        }
+        .Err(SystemError())
+    }
+
+    fn asked(self, style i32, prompt String) Result<own bytes.Bytes, i32> {
+        var length u64 = 0
+        var code i32 = 0
+        // SAFETY: `raw` is live; the answer holds `length` bytes till freed.
+        unsafe {
+            const answer = askNative(self.raw, style, prompt, &length, &code)
+            if code != Success() return .Err(code)
+            const copied = bytes.CopyFromRaw(answer, length)
+            releaseNative(answer, length)
+            const value = copied else {
+                return .Err(BufferError())
+            }
+            return .Ok(value)
+        }
+        .Err(SystemError())
+    }
+
+    // Asks for a secret through the conversation without showing what is
+    // typed; the answer comes back as bytes, not text.
+    fn Ask(self, prompt String) Result<own bytes.Bytes, i32> {
+        self.asked(HiddenPrompt(), prompt)
+    }
+
+    // Asks through the conversation, showing what is typed.
+    fn AskVisible(self, prompt String) Result<own bytes.Bytes, i32> {
+        self.asked(VisiblePrompt(), prompt)
+    }
+
+    // Shows information through the conversation.
+    fn Tell(self, message String) i32 {
+        // SAFETY: `raw` is the live handle libpam gave for this call.
+        unsafe {
+            return tellNative(self.raw, InfoMessage(), message)
+        }
+        SystemError()
+    }
+
+    // Shows an error through the conversation.
+    fn Warn(self, message String) i32 {
+        // SAFETY: `raw` is the live handle libpam gave for this call.
+        unsafe {
+            return tellNative(self.raw, ErrorMessage(), message)
+        }
+        SystemError()
+    }
+
+    // Keeps a secret under a name until the transaction ends, when its
+    // memory is zeroed; a later phase reads it back with `Kept`. Only a
+    // module may keep data: libpam answers SystemError to an application.
+    fn Keep(self, name String, secret bytes.Bytes) i32 {
+        const length = secret.Len() else {
+            return BufferError()
+        }
+        // SAFETY: the buffer holds `length` bytes; the transaction takes it.
+        unsafe {
+            const buffer = bufferNative(length)
+            if isNull(buffer) return BufferError()
+            match secret.CopyToRaw(buffer, length) {
+                Ok: {}
+                Err(_): {
+                    releaseNative(buffer, length)
+                    return BufferError()
+                }
+            }
+            return keepNative(self.raw, name, buffer, length)
+        }
+        SystemError()
+    }
+
+    // Returns a copy of the secret kept under a name.
+    fn Kept(self, name String) Result<own bytes.Bytes, i32> {
+        var length u64 = 0
+        var code i32 = 0
+        // SAFETY: the kept data stays `length` bytes long until pam_end.
+        unsafe {
+            const data = keptNative(self.raw, name, &length, &code)
+            if code != Success() return .Err(code)
+            const copied = bytes.CopyFromRaw(data, length)
+            const value = copied else {
+                return .Err(BufferError())
+            }
+            return .Ok(value)
+        }
+        .Err(SystemError())
+    }
+}
+
+// Wraps the handle a module entry point receives.
+//
+// SAFETY: `raw` must be the pam_handle_t libpam passed to the entry point,
+// and the result must not outlive that call.
+fn HandleOf(raw *void) Handle {
+    Handle { raw = raw }
+}
+
+// Returns the arguments a module entry point receives, as the service
+// file lists them.
+//
+// SAFETY: `count` and `values` must be the argc and argv libpam passed to
+// the entry point, used during that call.
+fn Arguments(count i32, values *const *const u8) texts.List {
+    var out = texts.NewList()
+    var index i32 = 0
+    while index < count {
+        // SAFETY: libpam passes `count` C strings in `values` for this call.
+        unsafe {
+            out.Append(argumentNative(count, values, index))
+        }
+        index += 1
+    }
+    out
+}
+
+// Tells whether `name` is among the module arguments.
+fn HasArgument(arguments texts.List, name String) bool {
+    var index i32 = 0
+    while index < arguments.Len() {
+        if arguments.At(index) == name return true
+        index += 1
+    }
+    false
+}
+

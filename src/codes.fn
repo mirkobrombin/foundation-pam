@@ -1,0 +1,104 @@
+package pam
+
+extern c fn codeNative(index i32) i32 as foundation_pam_code
+
+// Tells that a step succeeded: PAM_SUCCESS.
+fn Success() i32 {
+    codeNative(0)
+}
+
+// Tells that authentication failed: PAM_AUTH_ERR.
+fn AuthError() i32 {
+    codeNative(1)
+}
+
+// Tells that the conversation failed: PAM_CONV_ERR.
+fn ConversationError() i32 {
+    codeNative(2)
+}
+
+// Tells that the user is not known: PAM_USER_UNKNOWN.
+fn UserUnknown() i32 {
+    codeNative(3)
+}
+
+// Tells that what authentication needs cannot be reached:
+// PAM_AUTHINFO_UNAVAIL.
+fn AuthInfoUnavailable() i32 {
+    codeNative(4)
+}
+
+// Tells that memory ran out: PAM_BUF_ERR.
+fn BufferError() i32 {
+    codeNative(5)
+}
+
+// Tells that a session could not be set up: PAM_SESSION_ERR.
+fn SessionError() i32 {
+    codeNative(6)
+}
+
+// Tells that the account has expired or is locked: PAM_ACCT_EXPIRED.
+fn AccountExpired() i32 {
+    codeNative(7)
+}
+
+// Tells that the service is misconfigured: PAM_SERVICE_ERR.
+fn ServiceError() i32 {
+    codeNative(8)
+}
+
+// Tells that the system failed: PAM_SYSTEM_ERR.
+fn SystemError() i32 {
+    codeNative(9)
+}
+
+// Tells that access is refused: PAM_PERM_DENIED.
+fn PermissionDenied() i32 {
+    codeNative(10)
+}
+
+// Tells that credentials could not be set: PAM_CRED_ERR.
+fn CredentialError() i32 {
+    codeNative(11)
+}
+
+// Asks libpam to leave this module out of the verdict: PAM_IGNORE.
+fn Ignore() i32 {
+    codeNative(12)
+}
+
+// Tells that the new password must be set first: PAM_NEW_AUTHTOK_REQD.
+fn NewTokenRequired() i32 {
+    codeNative(18)
+}
+
+// Tells that the transaction must stop: PAM_ABORT.
+fn Abort() i32 {
+    codeNative(19)
+}
+
+// Tells that too many attempts were made: PAM_MAXTRIES.
+fn MaxTries() i32 {
+    codeNative(17)
+}
+
+// Names the prompt style whose answer is not shown: PAM_PROMPT_ECHO_OFF.
+fn HiddenPrompt() i32 {
+    codeNative(13)
+}
+
+// Names the prompt style whose answer is shown: PAM_PROMPT_ECHO_ON.
+fn VisiblePrompt() i32 {
+    codeNative(14)
+}
+
+// Names the message style of an error: PAM_ERROR_MSG.
+fn ErrorMessage() i32 {
+    codeNative(15)
+}
+
+// Names the message style of plain information: PAM_TEXT_INFO.
+fn InfoMessage() i32 {
+    codeNative(16)
+}

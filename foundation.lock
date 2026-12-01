@@ -1,0 +1,6 @@
+format foundation.lock/v1
+root pam 0.1.0
+target linux
+foreign c pam-native 0.1.0 path native abi c/v1 sha256:de60b93b5e16a3c556df00f97d55a8d98218deca497e659b727a172c65c25993
+package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+edge pam texts

@@ -1,0 +1,123 @@
+package pam
+
+import texts
+
+extern c fn startNative(
+    serviceName String,
+    user String,
+    answers String,
+    directory String,
+    &code i32
+) *void as foundation_pam_start
+
+extern c fn handleNative(transaction *void) *void as foundation_pam_handle
+
+extern c fn stepNative(
+    transaction *void,
+    step i32,
+    flags i32
+) i32 as foundation_pam_step
+
+extern c fn shownNative(transaction *void) String as foundation_pam_shown
+
+extern c fn endNative(transaction *void) i32 as foundation_pam_end
+
+// An application's PAM transaction whose prompts are answered, in order,
+// from a list given at the start. It ends when dropped.
+struct Transaction {
+    raw *void
+
+    fn step(self, number i32, flags i32) i32 {
+        // SAFETY: `raw` is live until `drop` ends the transaction.
+        unsafe {
+            return stepNative(self.raw, number, flags)
+        }
+        SystemError()
+    }
+
+    // Runs pam_authenticate.
+    fn Authenticate(self, flags i32) i32 {
+        self.step(0, flags)
+    }
+
+    // Runs pam_acct_mgmt.
+    fn CheckAccount(self, flags i32) i32 {
+        self.step(1, flags)
+    }
+
+    // Runs pam_open_session.
+    fn OpenSession(self, flags i32) i32 {
+        self.step(2, flags)
+    }
+
+    // Runs pam_close_session.
+    fn CloseSession(self, flags i32) i32 {
+        self.step(3, flags)
+    }
+
+    // Runs pam_setcred.
+    fn SetCredentials(self, flags i32) i32 {
+        self.step(4, flags)
+    }
+
+    // Returns what the modules showed, one message per line after the
+    // digit of its style.
+    fn Shown(self) String {
+        // SAFETY: `raw` is live until `drop` ends the transaction.
+        unsafe {
+            return shownNative(self.raw)
+        }
+        ""
+    }
+
+    // Returns the handle the modules of this transaction receive.
+    fn Handle(self) Handle {
+        // SAFETY: `raw` is live until `drop` ends the transaction.
+        unsafe {
+            return Handle { raw = handleNative(self.raw) }
+        }
+        Handle { raw = self.raw }
+    }
+
+    fn drop(&self) void {
+        // SAFETY: `raw` came from `startNative` and is ended exactly once.
+        unsafe {
+            // The transaction is gone either way; its status has no reader.
+            discard endNative(self.raw)
+        }
+    }
+}
+
+// Starts a transaction for a service and a user, reading the services
+// from `directory`, or from the system configuration when it is empty.
+fn Start(
+    serviceName String,
+    user String,
+    answers texts.List,
+    directory String
+) Result<own Transaction, i32> {
+    var code i32 = 0
+    // SAFETY: the native side copies every argument before returning.
+    unsafe {
+        const raw = startNative(
+            serviceName,
+            user,
+            joined(answers),
+            directory,
+            &code
+        )
+        if code != Success() return .Err(code)
+        return .Ok(own Transaction { raw = raw })
+    }
+    .Err(SystemError())
+}
+
+fn joined(answers texts.List) String {
+    var out = ""
+    var index i32 = 0
+    while index < answers.Len() {
+        out = out + answers.At(index) + "\0"
+        index += 1
+    }
+    out
+}

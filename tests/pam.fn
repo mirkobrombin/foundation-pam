@@ -1,0 +1,128 @@
+package pam
+
+import std.bytes
+import std.env
+import std.fs
+import std.text
+import texts
+
+fn scratch() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        Some(value): value
+        None: "/tmp"
+    }
+}
+
+fn services() String {
+    const directory = scratch() + "/pam-services-test"
+    // The directory may be there from an earlier run.
+    discard fs.CreateDirectory(directory)
+    // A service file that cannot be written makes the tests below fail.
+    discard fs.WriteTextAtomic(
+        directory + "/permit",
+        "auth required pam_permit.so\naccount required pam_permit.so\n" +
+        "session required pam_permit.so\n",
+        4096
+    )
+    // See above.
+    discard fs.WriteTextAtomic(
+        directory + "/deny",
+        "auth required pam_deny.so\n",
+        4096
+    )
+    directory
+}
+
+fn answers(first String, second String) texts.List {
+    var out = texts.NewList()
+    out.Append(text.Copy(first))
+    out.Append(text.Copy(second))
+    out
+}
+
+test "the codes are the ones Linux-PAM defines" {
+    expect(Success() == 0)
+    expect(AuthError() == 7)
+    expect(ConversationError() == 19)
+    expect(UserUnknown() == 10)
+    expect(HiddenPrompt() == 1 && VisiblePrompt() == 2)
+    expect(ErrorMessage() == 3 && InfoMessage() == 4)
+}
+
+test "a module reads the user, asks, tells and keeps a secret" {
+    const given = answers("1234", "next")
+    const started = Start("permit", "alice", given, services()) else {
+        expect(false)
+        return
+    }
+    const handle = started.Handle()
+    const user = handle.User() else {
+        expect(false)
+        return
+    }
+    expect(user == "alice")
+    const pin = handle.Ask("PIN: ") else {
+        expect(false)
+        return
+    }
+    expect(bytes.ConstantTimeEqual(pin, bytes.FromText("1234")))
+    const shown = handle.AskVisible("Name: ") else {
+        expect(false)
+        return
+    }
+    expect(bytes.ConstantTimeEqual(shown, bytes.FromText("next")))
+    expect(handle.Tell("Touch your security key.") == Success())
+    expect(handle.Warn("This account is disabled.") == Success())
+    expect(
+        started.Shown() ==
+        "1PIN: \n2Name: \n4Touch your security key.\n" +
+        "3This account is disabled.\n"
+    )
+    var refused = false
+    match handle.Ask("More: ") {
+        Ok(_): {}
+        Err(code): {
+            refused = code == ConversationError()
+        }
+    }
+    expect(refused)
+    expect(handle.Keep("key", bytes.FromText("secret")) == SystemError())
+}
+
+test "a user nobody named is asked for" {
+    const started = Start("permit", "", answers("bob", ""), services()) else {
+        expect(false)
+        return
+    }
+    const user = started.Handle().User() else {
+        expect(false)
+        return
+    }
+    expect(user == "bob")
+}
+
+test "the steps of a transaction report what the modules decide" {
+    const permit = Start("permit", "alice", texts.NewList(), services()) else {
+        expect(false)
+        return
+    }
+    expect(permit.Authenticate(0) == Success())
+    expect(permit.CheckAccount(0) == Success())
+    expect(permit.OpenSession(0) == Success())
+    expect(permit.CloseSession(0) == Success())
+    const deny = Start("deny", "alice", texts.NewList(), services()) else {
+        expect(false)
+        return
+    }
+    expect(deny.Authenticate(0) == AuthError())
+}
+
+test "module arguments compare by name" {
+    var listed = texts.NewList()
+    listed.Append("verify")
+    expect(HasArgument(listed, "verify"))
+    expect(!HasArgument(listed, "debug"))
+}
