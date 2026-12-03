@@ -33,6 +33,12 @@ fn services() String {
         "auth required pam_deny.so\n",
         4096
     )
+    // See above.
+    discard fs.WriteTextAtomic(
+        directory + "/ask",
+        "auth required pam_unix.so\naccount required pam_permit.so\n",
+        4096
+    )
     directory
 }
 
@@ -125,4 +131,76 @@ test "module arguments compare by name" {
     listed.Append("verify")
     expect(HasArgument(listed, "verify"))
     expect(!HasArgument(listed, "debug"))
+}
+
+test "a login PAM lets in gets a session with its environment" {
+    var login = StartLogin("permit", "anyone", services())
+    expect(login.Started())
+    const said = login.Next()
+    expect(said.Kind == "done")
+    login.Settle()
+    expect(login.Prompts() == -1)
+    expect(login.PutEnv("XDG_SESSION_ID", "7") == Success())
+    expect(login.PutEnv("XDG_SEAT", "seat0") == Success())
+    expect(login.SetCredentials(EstablishCredentials()) == Success())
+    expect(login.OpenSession(0) == Success())
+    const environment = "\n" + login.Environment() + "\n"
+    expect(text.Contains(environment, "\nXDG_SESSION_ID=7\n"))
+    expect(text.Contains(environment, "\nXDG_SEAT=seat0\n"))
+    expect(login.CloseSession(0) == Success())
+    expect(login.SetCredentials(DeleteCredentials()) == Success())
+    login.End()
+    expect(!login.Started())
+    var silent = OpenLogin("permit", "anyone", services())
+    expect(silent.Started())
+    expect(silent.OpenSession(0) == Success())
+    expect(silent.CloseSession(0) == Success())
+    silent.End()
+}
+
+test "a login PAM turns away fails with its code" {
+    var login = StartLogin("deny", "anyone", services())
+    expect(login.Started())
+    const said = login.Next()
+    expect(said.Kind == "failed" && said.Code == AuthError())
+    expect(said.Text != "")
+    login.Settle()
+    login.End()
+}
+
+test "a login whose service is missing fails" {
+    var login = StartLogin("no-such-service", "anyone", services())
+    const said = login.Next()
+    expect(said.Kind == "failed")
+    login.Settle()
+    login.End()
+    var silent = OpenLogin("permit", "anyone", "/nonexistent-pam-directory")
+    expect(!silent.Started())
+    expect(silent.OpenSession(0) == SystemError())
+}
+
+test "what PAM asks reaches the program and its answer goes back" {
+    var login = StartLogin("ask", "nobody-here", services())
+    expect(login.Started())
+    const asked = login.Next()
+    expect(asked.Kind == "secret" && text.StartsWith(asked.Text, "Password"))
+    expect(login.Answer("not the password"))
+    const verdict = login.Next()
+    expect(verdict.Kind == "failed")
+    login.Settle()
+    login.End()
+    var second = StartLogin("ask", "nobody-here", services())
+    const again = second.Next()
+    expect(again.Kind == "secret")
+    second.Abandon()
+    expect(!second.Started())
+}
+
+test "ending a login while PAM still asks does not hang" {
+    var login = StartLogin("ask", "nobody-here", services())
+    const asked = login.Next()
+    expect(asked.Kind == "secret")
+    login.End()
+    expect(!login.Started())
+    expect(login.Prompts() == -1)
 }

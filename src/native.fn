@@ -1,0 +1,330 @@
+package pam
+
+import std.bytes
+
+// A message libpam hands a conversation, laid out as `struct pam_message`.
+@layout(c)
+struct NativeMessage {
+    // Holds the style: HiddenPrompt, VisiblePrompt, ErrorMessage or
+    // InfoMessage.
+    Style i32
+    // Holds the NUL-terminated text.
+    Text *const u8
+}
+
+// The answer a conversation gives one message, laid out as
+// `struct pam_response`. libpam frees `Text` with `free`.
+@layout(c)
+struct NativeResponse {
+    // Holds the NUL-terminated answer, or null for a message that asks
+    // nothing.
+    Text *u8
+    // Holds a code libpam does not read; always 0.
+    Code i32
+}
+
+// A conversation as libpam calls it, laid out as `struct pam_conv`.
+@layout(c)
+struct NativeConversation {
+    // Answers `count` messages, setting the responses to an array of
+    // `count` entries the caller frees.
+    Converse extern c fn(
+        i32,
+        *const *const NativeMessage,
+        **NativeResponse,
+        *void
+    ) i32
+    // Holds what libpam passes back to `Converse`.
+    Data *void
+}
+
+// The state of a `Login`, laid out for the thread that authenticates and
+// the conversation libpam calls on it.
+@layout(c)
+struct LoginState {
+    // Holds the conversation libpam calls; its data is this state.
+    Conversation NativeConversation
+    // Holds the handle of the transaction, null until it started.
+    Handle *void
+    // Holds the thread that authenticates.
+    Thread u64
+    // Holds the end of the pipe what PAM says is written to.
+    Prompts i32
+    // Holds the end of the pipe the answers are read from.
+    Answers i32
+    // Holds 1 until the thread that authenticates is joined.
+    Threaded i32
+    // Holds the status of the last step.
+    Status i32
+    // Holds the name of the service.
+    ServiceName *u8
+    // Holds the name of the user.
+    User *u8
+    // Holds the directory of the service files, null for the system's.
+    Directory *const u8
+}
+
+// The state of a transaction started by `Start`, laid out for the
+// conversation libpam calls.
+@layout(c)
+struct ScriptState {
+    // Holds the conversation libpam calls; its data is this state.
+    Conversation NativeConversation
+    // Holds the handle of the transaction.
+    Handle *void
+    // Holds the answers, each before a NUL.
+    Answers *u8
+    // Holds the number of bytes at `Answers`.
+    AnswersLength u64
+    // Holds the offset of the next answer.
+    Offset u64
+    // Holds the messages shown, NUL-terminated.
+    Shown *u8
+    // Holds the number of bytes at `Shown` before its NUL.
+    ShownLength u64
+    // Holds the status of the last step.
+    Last i32
+}
+
+extern c fn pamStart(
+    serviceName *const u8,
+    user *const u8,
+    conversation *const NativeConversation,
+    directory *const u8,
+    handle **void
+) i32 as pam_start_confdir
+
+extern c fn pamEnd(handle *void, status i32) i32 as pam_end
+
+extern c fn pamAuthenticate(handle *void, flags i32) i32 as pam_authenticate
+
+extern c fn pamAccount(handle *void, flags i32) i32 as pam_acct_mgmt
+
+extern c fn pamCredentials(handle *void, flags i32) i32 as pam_setcred
+
+extern c fn pamOpenSession(handle *void, flags i32) i32 as pam_open_session
+
+extern c fn pamCloseSession(handle *void, flags i32) i32 as pam_close_session
+
+extern c fn pamErrorText(handle *void, status i32) *const u8 as pam_strerror
+
+extern c fn pamPutEnv(handle *void, entry *const u8) i32 as pam_putenv
+
+extern c fn pamEnvironment(handle *void) **u8 as pam_getenvlist
+
+extern c fn pamUser(
+    handle *void,
+    user **const u8,
+    prompt *const u8
+) i32 as pam_get_user
+
+extern c fn pamItem(
+    handle *const void,
+    kind i32,
+    item **const void
+) i32 as pam_get_item
+
+extern c fn pamSetData(
+    handle *void,
+    name *const u8,
+    data *void,
+    cleanup extern c fn(*void, *void, i32) void
+) i32 as pam_set_data
+
+extern c fn pamData(
+    handle *const void,
+    name *const u8,
+    data **const void
+) i32 as pam_get_data
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+
+extern c fn resizedMemory(memory *void, size usize) *void as realloc
+
+extern c fn releaseMemory(memory *void) void as free
+
+extern c fn eraseMemory(memory *void, size usize) void as explicit_bzero
+
+extern c fn startThread(
+    thread *u64,
+    attributes *const void,
+    start extern c fn(*void) *void,
+    argument *void
+) i32 as pthread_create
+
+extern c fn joinThread(thread u64, result **void) i32 as pthread_join
+
+fn allocate(size u64) *u8 {
+    const wanted u64 = if size == 0 { 1 } else { size }
+    // SAFETY: null from calloc is refused before use.
+    unsafe {
+        const memory = pointerCast<*u8>(zeroedMemory(usize.From(wanted), 1))
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return memory
+    }
+}
+
+fn release(memory *u8) void {
+    // SAFETY: `memory` came from `allocate`, or is null, which free ignores.
+    unsafe {
+        releaseMemory(pointerCast<*void>(memory))
+    }
+}
+
+fn releaseSecret(memory *u8, length u64) void {
+    if isNull(memory) return
+    // SAFETY: `memory` is a live allocation of `length` bytes.
+    unsafe {
+        eraseMemory(pointerCast<*void>(memory), usize.From(length))
+        releaseMemory(pointerCast<*void>(memory))
+    }
+}
+
+// Returns the number of bytes before the NUL of a C string, 0 for null.
+fn cLength(text *const u8) u64 {
+    if isNull(text) return 0
+    var length u64 = 0
+    // SAFETY: the scan stops at the NUL of the string.
+    unsafe {
+        while *(text + usize.From(length)) != 0 {
+            length += 1
+        }
+    }
+    length
+}
+
+fn sequenceLength(first u8) u64 {
+    if first < 128 return 1
+    if first >= 194 && first <= 223 return 2
+    if first >= 224 && first <= 239 return 3
+    if first >= 240 && first <= 244 return 4
+    0
+}
+
+// Returns the length of the UTF-8 sequence at `text`, or 0 when the bytes
+// there are not one.
+fn sequenceAt(text *const u8, left u64) u64 {
+    // SAFETY: reads stay below `need`, checked against `left`.
+    unsafe {
+        const first = *text
+        const need = sequenceLength(first)
+        if need == 0 || left < need return 0
+        var index u64 = 1
+        while index < need {
+            if *(text + usize.From(index)) / 64 != 2 return 0
+            index += 1
+        }
+        if need < 3 return need
+        if !widthAllowed(first, *(text + 1)) return 0
+        return need
+    }
+    0
+}
+
+// Refuses the overlong forms and the surrogates the second byte of a
+// three or four byte sequence would give.
+fn widthAllowed(first u8, second u8) bool {
+    if first == 224 && second < 160 return false
+    if first == 237 && second >= 160 return false
+    if first == 240 && second < 144 return false
+    if first == 244 && second >= 144 return false
+    true
+}
+
+// Copies `length` bytes of C text into a String, each byte that does not
+// start a UTF-8 sequence becoming U+FFFD.
+fn textOf(source *const u8, length u64) String {
+    if isNull(source) || length == 0 return ""
+    const opened = bytes.NewBuilder(length * 3 + 1) else {
+        return ""
+    }
+    var builder = opened
+    var at u64 = 0
+    // SAFETY: `source` holds `length` bytes; every read is below it.
+    unsafe {
+        while at < length {
+            const here = source + usize.From(at)
+            const step = sequenceAt(here, length - at)
+            if step == 0 {
+                // The builder was made for three bytes of every input byte.
+                discard builder.WriteByte(239)
+                // See above.
+                discard builder.WriteByte(191)
+                // See above.
+                discard builder.WriteByte(189)
+                at += 1
+                continue
+            }
+            var index u64 = 0
+            while index < step {
+                // See above.
+                discard builder.WriteByte(u64.From(*(here + usize.From(index))))
+                index += 1
+            }
+            at += step
+        }
+    }
+    const data = builder.Finish() else {
+        return ""
+    }
+    const words = data.Text() else {
+        return ""
+    }
+    words
+}
+
+// Copies a NUL-terminated C string into a String; see `textOf`.
+fn fromC(text *const u8) String {
+    textOf(text, cLength(text))
+}
+
+// Reports whether a C string is UTF-8 throughout.
+fn validC(text *const u8) bool {
+    const length = cLength(text)
+    var at u64 = 0
+    // SAFETY: `text` holds `length` bytes before its NUL.
+    unsafe {
+        while at < length {
+            const step = sequenceAt(text + usize.From(at), length - at)
+            if step == 0 return false
+            at += step
+        }
+    }
+    true
+}
+
+// Returns a copy of the bytes of `words` followed by a NUL, for `release`.
+fn toC(words String) *u8 {
+    const data = bytes.FromText(words)
+    const size = data.Len() else {
+        panic("text length out of range")
+    }
+    const copy = allocate(size + 1)
+    if size > 0 {
+        match data.CopyToRaw(copy, size) {
+            Ok: {}
+            Err(_): panic("text copy failed")
+        }
+    }
+    copy
+}
+
+// Returns a NUL-terminated copy of `words`, or null for an empty one, as
+// libpam takes an absent user or directory.
+fn toCOrNull(words String) *const u8 {
+    if words != "" return toC(words)
+    // SAFETY: a null pointer is what libpam takes for an absent value.
+    unsafe {
+        return null<*const u8>()
+    }
+}
+
+fn allocateSize(size usize) *u8 {
+    allocate(u64.From(size))
+}
+
+fn pointerSize() u64 {
+    u64.From(sizeOf<*void>())
+}

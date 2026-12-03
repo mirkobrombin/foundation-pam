@@ -1,36 +1,141 @@
 package pam
 
+import std.format
+import std.text
 import texts
 
-extern c fn startNative(
-    serviceName String,
-    user String,
-    answers String,
-    directory String,
-    &code i32
-) *void as foundation_pam_start
+fn noteShown(state *ScriptState, style i32, words String) bool {
+    const line = format.I32(style) + words + "\n"
+    const added = toC(line)
+    const size = cLength(added)
+    // SAFETY: `Shown` grows by `size` + 1 bytes before the copy.
+    unsafe {
+        const before = (*state).ShownLength
+        const grown = pointerCast<*u8>(resizedMemory(
+                pointerCast<*void>((*state).Shown),
+                usize.From(before + size + 1)
+            ))
+        if isNull(grown) {
+            release(added)
+            return false
+        }
+        var index u64 = 0
+        while index <= size {
+            *(grown + usize.From(before + index)) = *(added + usize.From(index))
+            index += 1
+        }
+        (*state).Shown = pointerCast<*u8>(grown)
+        (*state).ShownLength = before + size
+    }
+    release(added)
+    true
+}
 
-extern c fn handleNative(transaction *void) *void as foundation_pam_handle
+fn nextAnswer(state *ScriptState) *u8 {
+    // SAFETY: every answer ends in a NUL before `AnswersLength`.
+    unsafe {
+        if (*state).Offset >= (*state).AnswersLength return null<*u8>()
+        const answer = (*state).Answers + usize.From((*state).Offset)
+        const length = cLength(answer)
+        const copy = allocate(length + 1)
+        var index u64 = 0
+        while index < length {
+            *(copy + usize.From(index)) = *(answer + usize.From(index))
+            index += 1
+        }
+        (*state).Offset = (*state).Offset + length + 1
+        return copy
+    }
+}
 
-extern c fn stepNative(
-    transaction *void,
-    step i32,
-    flags i32
-) i32 as foundation_pam_step
+// Notes one message and answers it into `reply` when it asks; false when
+// no answer is left.
+fn answerOne(
+    state *ScriptState,
+    message *const NativeMessage,
+    reply *NativeResponse
+) bool {
+    // SAFETY: libpam's message and the reply slot are live for the call.
+    unsafe {
+        const style = (*message).Style
+        discard noteShown(state, style, fromC((*message).Text))
+        if style != HiddenPrompt() && style != VisiblePrompt() return true
+        const answer = nextAnswer(state)
+        if isNull(answer) return false
+        *reply = NativeResponse { Text = answer Code = 0 }
+        return true
+    }
+}
 
-extern c fn shownNative(transaction *void) String as foundation_pam_shown
+extern c fn answerScript(
+    count i32,
+    messages *const *const NativeMessage,
+    responses **NativeResponse,
+    data *void
+) i32 as foundation_pam_answer_script {
+    if count <= 0 || count > 32 return ConversationError()
+    // SAFETY: libpam passes `count` messages and the state.
+    unsafe {
+        const state = pointerCast<*ScriptState>(data)
+        const many = usize.From(count) else {
+            return ConversationError()
+        }
+        const each = sizeOf<NativeResponse>()
+        const out = pointerCast<*NativeResponse>(zeroedMemory(many, each))
+        if isNull(out) return BufferError()
+        var index usize = 0
+        while index < many {
+            if !answerOne(state, *(messages + index), out + index) {
+                releaseAnswers(out, index)
+                return ConversationError()
+            }
+            index += 1
+        }
+        *responses = out
+        return Success()
+    }
+}
 
-extern c fn endNative(transaction *void) i32 as foundation_pam_end
+fn releaseAnswers(out *NativeResponse, count usize) void {
+    var index usize = 0
+    // SAFETY: `out` holds `count` responses, null or from `allocate`.
+    unsafe {
+        while index < count {
+            const answer = (*(out + index)).Text
+            releaseSecret(answer, cLength(answer))
+            index += 1
+        }
+        releaseMemory(pointerCast<*void>(out))
+    }
+}
 
 // An application's PAM transaction whose prompts are answered, in order,
 // from a list given at the start. It ends when dropped.
 struct Transaction {
-    raw *void
+    raw *ScriptState
 
     fn step(self, number i32, flags i32) i32 {
         // SAFETY: `raw` is live until `drop` ends the transaction.
         unsafe {
-            return stepNative(self.raw, number, flags)
+            const handle = (*self.raw).Handle
+            var code = SystemError()
+            if number == 0 {
+                code = pamAuthenticate(handle, flags)
+            }
+            if number == 1 {
+                code = pamAccount(handle, flags)
+            }
+            if number == 2 {
+                code = pamOpenSession(handle, flags)
+            }
+            if number == 3 {
+                code = pamCloseSession(handle, flags)
+            }
+            if number == 4 {
+                code = pamCredentials(handle, flags)
+            }
+            (*self.raw).Last = code
+            return code
         }
         SystemError()
     }
@@ -65,7 +170,7 @@ struct Transaction {
     fn Shown(self) String {
         // SAFETY: `raw` is live until `drop` ends the transaction.
         unsafe {
-            return shownNative(self.raw)
+            return fromC((*self.raw).Shown)
         }
         ""
     }
@@ -74,17 +179,25 @@ struct Transaction {
     fn Handle(self) Handle {
         // SAFETY: `raw` is live until `drop` ends the transaction.
         unsafe {
-            return Handle { raw = handleNative(self.raw) }
+            return Handle { raw = (*self.raw).Handle }
         }
-        Handle { raw = self.raw }
     }
 
     fn drop(&self) void {
-        // SAFETY: `raw` came from `startNative` and is ended exactly once.
-        unsafe {
+        freeScript(self.raw)
+    }
+}
+
+fn freeScript(state *ScriptState) void {
+    // SAFETY: `state` came from `Start` and is freed once.
+    unsafe {
+        if !isNull((*state).Handle) {
             // The transaction is gone either way; its status has no reader.
-            discard endNative(self.raw)
+            discard pamEnd((*state).Handle, (*state).Last)
         }
+        releaseSecret((*state).Answers, (*state).AnswersLength)
+        release((*state).Shown)
+        releaseMemory(pointerCast<*void>(state))
     }
 }
 
@@ -96,18 +209,39 @@ fn Start(
     answers texts.List,
     directory String
 ) Result<own Transaction, i32> {
-    var code i32 = 0
-    // SAFETY: the native side copies every argument before returning.
+    const given = joined(answers)
+    const serviceText = toC(serviceName)
+    const login = toCOrNull(user)
+    const where = toCOrNull(directory)
+    // SAFETY: libpam copies the names; a failed start frees the state.
     unsafe {
-        const raw = startNative(
-            serviceName,
-            user,
-            joined(answers),
-            directory,
-            &code
+        const stateSize = sizeOf<ScriptState>()
+        const state = pointerCast<*ScriptState>(allocateSize(stateSize))
+        (*state).Answers = toC(given)
+        (*state).AnswersLength = text.ByteLen(given)
+        (*state).Conversation = NativeConversation {
+            Converse = answerScript
+            Data = pointerCast<*void>(state)
+        }
+        const base = pointerCast<*u8>(state)
+        const at = offsetOf<ScriptState>("Handle")
+        const handleSlot = pointerCast<**void>(base + at)
+        const code = pamStart(
+            serviceText,
+            login,
+            pointerCast<*const NativeConversation>(state),
+            where,
+            handleSlot
         )
-        if code != Success() return .Err(code)
-        return .Ok(own Transaction { raw = raw })
+        release(serviceText)
+        release(pointerCast<*u8>(login))
+        release(pointerCast<*u8>(where))
+        if code != Success() {
+            (*state).Handle = null<*void>()
+            freeScript(state)
+            return .Err(code)
+        }
+        return .Ok(own Transaction { raw = state })
     }
     .Err(SystemError())
 }

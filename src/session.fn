@@ -1,0 +1,614 @@
+package pam
+
+import std.bytes
+import std.format
+import std.parse
+import std.text
+import texts
+
+// What PAM says while a user is being authenticated.
+struct Prompt {
+    // Tells what the text is: `secret` for a question whose answer must
+    // not show, `visible` for one whose answer may, `info` and `error`
+    // for something to tell the user, `done` when the user is
+    // authenticated, `failed` when not.
+    Kind String
+    // Holds the question or the message; for `failed`, what PAM said.
+    Text String
+    // Holds the status of PAM for `failed`.
+    Code i32
+}
+
+// Names the kind of a frame, or gives "" for a failure.
+fn kindName(kind u8) String {
+    if kind == 0 return "done"
+    if kind == 1 return "secret"
+    if kind == 2 return "visible"
+    if kind == 3 return "error"
+    if kind == 4 return "info"
+    ""
+}
+
+struct received {
+    ok bool
+    kind u8
+    data *u8
+    length u64
+}
+
+fn frameLimit() u64 {
+    65536
+}
+
+fn closeDescriptor(descriptor i32) void {
+    if descriptor < 0 return
+    // SAFETY: the descriptor belongs to this login and is closed once.
+    unsafe {
+        discard syscall("close", descriptor)
+    }
+}
+
+fn writeAll(descriptor i32, data *const u8, size u64) bool {
+    var sent u64 = 0
+    while sent < size {
+        // SAFETY: `data` holds `size` bytes and the write stays below them.
+        unsafe {
+            const at = data + usize.From(sent)
+            const put = syscall("write", descriptor, at, size - sent)
+            if put == -4 continue
+            if put <= 0 return false
+            const count = u64.From(put) else {
+                return false
+            }
+            sent += count
+        }
+    }
+    true
+}
+
+fn readAll(descriptor i32, data *u8, size u64) bool {
+    var got u64 = 0
+    while got < size {
+        // SAFETY: `data` holds `size` bytes and the read stays below them.
+        unsafe {
+            const at = data + usize.From(got)
+            const read = syscall("read", descriptor, at, size - got)
+            if read == -4 continue
+            if read <= 0 return false
+            const count = u64.From(read) else {
+                return false
+            }
+            got += count
+        }
+    }
+    true
+}
+
+// Writes a frame: one byte of kind, four of length low byte first, and
+// the bytes of `words`. The frame is zeroed once written, as it may hold
+// a secret.
+fn sendFrame(descriptor i32, kind u8, words String) bool {
+    const data = bytes.FromText(words)
+    const size = data.Len() else {
+        return false
+    }
+    if size > frameLimit() return false
+    const frame = allocate(size + 5)
+    var sent = false
+    // SAFETY: `frame` holds `size` + 5 bytes and every write is below them.
+    unsafe {
+        *frame = kind
+        var rest = size
+        var index u64 = 1
+        while index < 5 {
+            const low = u8.From(rest % 256) else {
+                return false
+            }
+            *(frame + usize.From(index)) = low
+            rest = rest / 256
+            index += 1
+        }
+        var copied = size == 0
+        if size > 0 {
+            match data.CopyToRaw(frame + 5, size) {
+                Ok: {
+                    copied = true
+                }
+                Err(_): {}
+            }
+        }
+        if copied {
+            sent = writeAll(descriptor, frame, size + 5)
+        }
+    }
+    releaseSecret(frame, size + 5)
+    sent
+}
+
+// Reads a frame into memory that holds its bytes and a NUL, for
+// `releaseSecret`.
+fn receiveFrame(descriptor i32) received {
+    const header = allocate(5)
+    // SAFETY: `header` holds 5 bytes; `data` holds `length` + 1 bytes.
+    unsafe {
+        const failed = received {
+            ok = false
+            kind = 0
+            data = null<*u8>()
+            length = 0
+        }
+        if !readAll(descriptor, header, 5) {
+            release(header)
+            return failed
+        }
+        const kind = *header
+        var length u64 = 0
+        var index u64 = 5
+        while index > 1 {
+            index -= 1
+            length = length * 256 + u64.From(*(header + usize.From(index)))
+        }
+        release(header)
+        if length > frameLimit() return failed
+        const data = allocate(length + 1)
+        if length > 0 && !readAll(descriptor, data, length) {
+            releaseSecret(data, length)
+            return failed
+        }
+        return received { ok = true kind = kind data = data length = length }
+    }
+}
+
+// Passes one message of PAM to the program as a frame, and puts the
+// answer the program sends back into `reply` when the message asks.
+fn askProgram(
+    state *LoginState,
+    message *const NativeMessage,
+    reply *NativeResponse
+) bool {
+    // SAFETY: libpam's message, the reply slot and the state are live.
+    unsafe {
+        const style = (*message).Style
+        const kind = u8.From(style) else {
+            return false
+        }
+        const words = fromC((*message).Text)
+        if !sendFrame((*state).Prompts, kind, words) return false
+        const answer = receiveFrame((*state).Answers)
+        if !answer.ok return false
+        const asks = style == HiddenPrompt() || style == VisiblePrompt()
+        if !asks || answer.kind == 0 {
+            releaseSecret(answer.data, answer.length)
+            return !asks
+        }
+        *reply = NativeResponse { Text = answer.data Code = 0 }
+        return true
+    }
+}
+
+extern c fn converseLogin(
+    count i32,
+    messages *const *const NativeMessage,
+    responses **NativeResponse,
+    data *void
+) i32 as foundation_pam_converse_login {
+    if count <= 0 || count > 32 return ConversationError()
+    // SAFETY: libpam passes `count` messages and the state.
+    unsafe {
+        const state = pointerCast<*LoginState>(data)
+        if (*state).Prompts < 0 return ConversationError()
+        const many = usize.From(count) else {
+            return ConversationError()
+        }
+        const each = sizeOf<NativeResponse>()
+        const out = pointerCast<*NativeResponse>(zeroedMemory(many, each))
+        if isNull(out) return BufferError()
+        var index usize = 0
+        while index < many {
+            if !askProgram(state, *(messages + index), out + index) {
+                releaseAnswers(out, index)
+                return ConversationError()
+            }
+            index += 1
+        }
+        *responses = out
+        return Success()
+    }
+}
+
+// Keeps SIGPIPE from the thread that authenticates: a program that ended
+// the login closes its ends, and a frame written then fails with EPIPE.
+fn holdBrokenPipes() void {
+    const mask = allocate(8)
+    // SAFETY: `mask` holds the 8 bytes of a kernel signal set.
+    unsafe {
+        *(mask + 1) = 16
+        discard syscall("rt_sigprocmask", 0, mask, 0, 8)
+    }
+    release(mask)
+}
+
+fn startTransaction(state *LoginState) i32 {
+    // SAFETY: the state is live; libpam copies the names it is given.
+    unsafe {
+        const base = pointerCast<*u8>(state)
+        const at = offsetOf<LoginState>("Handle")
+        const code = pamStart(
+            (*state).ServiceName,
+            (*state).User,
+            pointerCast<*const NativeConversation>(state),
+            (*state).Directory,
+            pointerCast<**void>(base + at)
+        )
+        if code != Success() {
+            (*state).Handle = null<*void>()
+        }
+        return code
+    }
+}
+
+fn authenticate(state *LoginState) void {
+    holdBrokenPipes()
+    const started = startTransaction(state)
+    // SAFETY: the state stays live until the program joins this thread.
+    unsafe {
+        const prompts = (*state).Prompts
+        if started != Success() {
+            const failure = format.I32(started) + " pam_start failed"
+            discard sendFrame(prompts, 255, failure)
+            return
+        }
+        const handle = (*state).Handle
+        var code = pamAuthenticate(handle, 0)
+        if code == Success() {
+            code = pamAccount(handle, 0)
+        }
+        (*state).Status = code
+        if code != Success() {
+            const reason = fromC(pamErrorText(handle, code))
+            discard sendFrame(prompts, 255, format.I32(code) + " " + reason)
+            return
+        }
+        discard sendFrame(prompts, 0, "")
+    }
+}
+
+extern c fn authenticateLogin(data *void) *void as foundation_pam_login {
+    // SAFETY: the thread receives the state `StartLogin` made.
+    unsafe {
+        authenticate(pointerCast<*LoginState>(data))
+        return null<*void>()
+    }
+}
+
+fn newLoginState(
+    serviceName String,
+    user String,
+    directory String
+) *LoginState {
+    const stateSize = sizeOf<LoginState>()
+    const memory = allocateSize(stateSize)
+    // SAFETY: the state was just allocated and is owned by the login.
+    unsafe {
+        const state = pointerCast<*LoginState>(memory)
+        (*state).ServiceName = toC(serviceName)
+        (*state).User = toC(user)
+        (*state).Directory = toCOrNull(directory)
+        (*state).Prompts = -1
+        (*state).Answers = -1
+        (*state).Conversation = NativeConversation {
+            Converse = converseLogin
+            Data = pointerCast<*void>(state)
+        }
+        return state
+    }
+}
+
+fn freeLoginState(state *LoginState) void {
+    // SAFETY: the state is freed once, after its thread was joined.
+    unsafe {
+        if !isNull((*state).Handle) {
+            // The transaction is gone either way; its status has no reader.
+            discard pamEnd((*state).Handle, (*state).Status)
+        }
+        release((*state).ServiceName)
+        release((*state).User)
+        release(pointerCast<*u8>((*state).Directory))
+        releaseMemory(pointerCast<*void>(state))
+    }
+}
+
+struct pipeEnds {
+    reader i32
+    writer i32
+}
+
+fn makePipe() Result<pipeEnds, i32> {
+    const ends = allocate(8)
+    // SAFETY: `ends` holds the two descriptors pipe2 writes.
+    unsafe {
+        const descriptors = pointerCast<*i32>(ends)
+        const made = syscall("pipe2", descriptors, 524288)
+        const reader = *descriptors
+        const pair = pipeEnds { reader = reader writer = *(descriptors + 1) }
+        release(ends)
+        if made != 0 return .Err(SystemError())
+        return .Ok(pair)
+    }
+}
+
+// A login: a PAM transaction whose authentication runs on a thread of
+// its own, so that a program waits for what PAM asks along with its other
+// work, and whose session the program then opens and closes. End it with
+// `End`.
+struct Login {
+    state *LoginState
+    prompts i32
+    answers i32
+
+    // Reports whether the login could be started.
+    fn Started(self) bool {
+        !isNull(self.state)
+    }
+
+    // Waits for what PAM says next while it authenticates the user.
+    fn Next(self) Prompt {
+        const failed = Prompt {
+            Kind = "failed"
+            Text = "the login broke off"
+            Code = SystemError()
+        }
+        if self.prompts < 0 return failed
+        const frame = receiveFrame(self.prompts)
+        if !frame.ok return failed
+        const words = textOf(frame.data, frame.length)
+        releaseSecret(frame.data, frame.length)
+        const name = kindName(frame.kind)
+        if name != "" return Prompt { Kind = name Text = words Code = 0 }
+        const halves = texts.Cut(words, " ")
+        Prompt {
+            Kind = "failed"
+            Text = text.Copy(halves.After)
+            Code = codeOf(text.Copy(halves.Before))
+        }
+    }
+
+    // Answers what PAM asked.
+    fn Answer(self, words String) bool {
+        sendFrame(self.answers, 1, words)
+    }
+
+    // Tells PAM the user gives no answer.
+    fn GiveUp(self) bool {
+        sendFrame(self.answers, 0, "")
+    }
+
+    // Returns the descriptor what PAM says arrives on, to wait on it, or
+    // -1 once the authentication wound up.
+    fn Prompts(self) i32 {
+        self.prompts
+    }
+
+    // Waits for the authentication to wind up, once `Next` gave `done`
+    // or `failed`.
+    fn Settle(&self) void {
+        if !isNull(self.state) {
+            joinLogin(self.state)
+        }
+        self.closeEnds()
+    }
+
+    fn closeEnds(&self) void {
+        closeDescriptor(self.prompts)
+        closeDescriptor(self.answers)
+        self.prompts = -1
+        self.answers = -1
+    }
+
+    // Gives up on an authentication that is still asking, and ends the
+    // login.
+    fn Abandon(&self) void {
+        var asking = self.prompts >= 0
+        while asking {
+            // A thread that already ended reads nothing more.
+            discard self.GiveUp()
+            const said = self.Next()
+            asking = said.Kind != "done" && said.Kind != "failed"
+        }
+        self.End()
+    }
+
+    fn handle(self) *void {
+        // SAFETY: a started login keeps its state until `End`.
+        unsafe {
+            if isNull(self.state) return null<*void>()
+            return (*self.state).Handle
+        }
+    }
+
+    fn ran(self, code i32) i32 {
+        // SAFETY: a started login keeps its state until `End`.
+        unsafe {
+            if !isNull(self.state) {
+                (*self.state).Status = code
+            }
+        }
+        code
+    }
+
+    // Sets a variable in the environment of the session. Returns the
+    // status of PAM, Success when it went well.
+    fn PutEnv(self, name String, value String) i32 {
+        const raw = self.handle()
+        if isNull(raw) return SystemError()
+        const entry = toC(name + "=" + value)
+        // SAFETY: the handle is live until `End`; libpam copies the entry.
+        unsafe {
+            const code = pamPutEnv(raw, entry)
+            release(entry)
+            return self.ran(code)
+        }
+    }
+
+    // Runs pam_setcred with EstablishCredentials or DeleteCredentials.
+    fn SetCredentials(self, flags i32) i32 {
+        const raw = self.handle()
+        if isNull(raw) return SystemError()
+        // SAFETY: the handle is live until `End`.
+        unsafe {
+            return self.ran(pamCredentials(raw, flags))
+        }
+    }
+
+    // Runs pam_open_session.
+    fn OpenSession(self, flags i32) i32 {
+        const raw = self.handle()
+        if isNull(raw) return SystemError()
+        // SAFETY: the handle is live until `End`.
+        unsafe {
+            return self.ran(pamOpenSession(raw, flags))
+        }
+    }
+
+    // Runs pam_close_session.
+    fn CloseSession(self, flags i32) i32 {
+        const raw = self.handle()
+        if isNull(raw) return SystemError()
+        // SAFETY: the handle is live until `End`.
+        unsafe {
+            return self.ran(pamCloseSession(raw, flags))
+        }
+    }
+
+    // Returns what PAM says about its last status.
+    fn Reason(self) String {
+        const raw = self.handle()
+        if isNull(raw) return ""
+        // SAFETY: the handle is live; libpam owns the text, read here.
+        unsafe {
+            return fromC(pamErrorText(raw, (*self.state).Status))
+        }
+    }
+
+    // Returns the environment PAM built for the session, a `NAME=value`
+    // line each.
+    fn Environment(self) String {
+        const raw = self.handle()
+        if isNull(raw) return ""
+        // SAFETY: pam_getenvlist hands over a NULL-ended list of strings.
+        unsafe {
+            const list = pamEnvironment(raw)
+            if isNull(list) return ""
+            var lines = ""
+            var index usize = 0
+            var entry = *list
+            while !isNull(entry) {
+                const words = fromC(entry)
+                const kept = text.Contains(words, "=")
+                if kept && !text.Contains(words, "\n") {
+                    lines = lines + words + "\n"
+                }
+                releaseSecret(entry, cLength(entry))
+                index += 1
+                entry = *(list + index)
+            }
+            releaseMemory(pointerCast<*void>(list))
+            return texts.Trim(lines)
+        }
+    }
+
+    // Ends the login: gives up an authentication still asking, waits for
+    // its thread and ends the transaction.
+    fn End(&self) void {
+        if isNull(self.state) return
+        // Closing these ends first lets a thread still asking give up, so
+        // waiting for it cannot hang.
+        self.closeEnds()
+        joinLogin(self.state)
+        freeLoginState(self.state)
+        // SAFETY: the state was freed; the login holds nothing any more.
+        unsafe {
+            self.state = null<*LoginState>()
+        }
+    }
+}
+
+fn joinLogin(state *LoginState) void {
+    // SAFETY: the state is live; the thread is joined once.
+    unsafe {
+        if (*state).Threaded != 1 return
+        const slot = pointerCast<**void>(allocate(pointerSize()))
+        discard joinThread((*state).Thread, slot)
+        release(pointerCast<*u8>(slot))
+        (*state).Threaded = 0
+        closeDescriptor((*state).Prompts)
+        closeDescriptor((*state).Answers)
+        (*state).Prompts = -1
+        (*state).Answers = -1
+    }
+}
+
+// Starts authenticating a user for a service, reading the service files
+// from `directory`, or from the system configuration when it is empty.
+// What PAM asks comes through `Next`.
+fn StartLogin(serviceName String, user String, directory String) Login {
+    const asked = makePipe() else {
+        return NoLogin()
+    }
+    const told = makePipe() else {
+        closeDescriptor(asked.reader)
+        closeDescriptor(asked.writer)
+        return NoLogin()
+    }
+    const state = newLoginState(serviceName, user, directory)
+    // SAFETY: the thread owns the state's ends until it is joined.
+    unsafe {
+        (*state).Prompts = asked.writer
+        const base = pointerCast<*u8>(state)
+        (*state).Answers = told.reader
+        const at = offsetOf<LoginState>("Thread")
+        const thread = pointerCast<*u64>(base + at)
+        const nothing = null<*const void>()
+        const data = pointerCast<*void>(state)
+        if startThread(thread, nothing, authenticateLogin, data) != 0 {
+            closeDescriptor(asked.reader)
+            closeDescriptor(told.writer)
+            closeDescriptor(asked.writer)
+            closeDescriptor(told.reader)
+            freeLoginState(state)
+            return NoLogin()
+        }
+        (*state).Threaded = 1
+    }
+    Login { state = state prompts = asked.reader answers = told.writer }
+}
+
+// Starts a transaction for a user nobody is asked about, for a session
+// that starts without a login.
+fn OpenLogin(serviceName String, user String, directory String) Login {
+    const state = newLoginState(serviceName, user, directory)
+    if startTransaction(state) != Success() {
+        freeLoginState(state)
+        return NoLogin()
+    }
+    Login { state = state prompts = -1 answers = -1 }
+}
+
+// Returns a login that holds nothing, to stand where none was started.
+fn NoLogin() Login {
+    // SAFETY: a null state is what a login that holds nothing keeps.
+    unsafe {
+        return Login { state = null<*LoginState>() prompts = -1 answers = -1 }
+    }
+}
+
+// Reads the number PAM gave a failure, or -1.
+fn codeOf(value String) i32 {
+    const number = parse.I64(value) else {
+        return -1
+    }
+    const fit = i32.From(number) else {
+        return -1
+    }
+    fit
+}
