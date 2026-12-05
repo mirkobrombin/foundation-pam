@@ -5,6 +5,7 @@ sdk ^1.1.0
 fcs strict
 source src
 test_source tests
+target linux
 native_library c
 native_name foundation_pam
 native_link pam target linux
